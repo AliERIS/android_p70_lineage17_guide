@@ -1,0 +1,281 @@
+diff --git a/arch/arm64/include/asm/unistd.h b/arch/arm64/include/asm/unistd.h
+index f67d0ec2..90ca59dc 100644
+--- a/arch/arm64/include/asm/unistd.h
++++ b/arch/arm64/include/asm/unistd.h
+@@ -43,7 +43,7 @@
+ #define __ARM_NR_compat_cacheflush	(__ARM_NR_COMPAT_BASE+2)
+ #define __ARM_NR_compat_set_tls		(__ARM_NR_COMPAT_BASE+5)
+ 
+-#define __NR_compat_syscalls		384
++#define __NR_compat_syscalls		386
+ #endif
+ 
+ #define __ARCH_WANT_SYS_CLONE
+diff --git a/arch/arm64/include/asm/unistd32.h b/arch/arm64/include/asm/unistd32.h
+index 76d09456..a5796633 100644
+--- a/arch/arm64/include/asm/unistd32.h
++++ b/arch/arm64/include/asm/unistd32.h
+@@ -789,3 +789,6 @@ __SYSCALL(381, sys_ni_syscall)
+ __SYSCALL(382, sys_ni_syscall)
+ #define __NR_seccomp 383
+ __SYSCALL(__NR_seccomp, sys_seccomp)
++__SYSCALL(384, sys_ni_syscall)
++#define __NR_memfd_create 385
++__SYSCALL(__NR_memfd_create, sys_memfd_create)
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index 85e925cb..1ddb0464 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -848,4 +848,6 @@ asmlinkage long sys_kcmp(pid_t pid1, pid_t pid2, int type,
+ asmlinkage long sys_finit_module(int fd, const char __user *uargs, int flags);
+ asmlinkage long sys_seccomp(unsigned int op, unsigned int flags,
+ 			    const char __user *uargs);
++asmlinkage long sys_memfd_create(const char __user *uname_ptr,
++				 unsigned int flags);
+ #endif
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index b422ad5d..194281b3 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -702,9 +702,11 @@ __SYSCALL(__NR_renameat2, sys_renameat2)
+  */
+ #define __NR_seccomp 277
+ __SYSCALL(__NR_seccomp, sys_seccomp)
++#define __NR_memfd_create 279
++__SYSCALL(__NR_memfd_create, sys_memfd_create)
+ 
+ #undef __NR_syscalls
+-#define __NR_syscalls 278
++#define __NR_syscalls 280
+ 
+ /*
+  * All syscalls below here should go away really,
+diff --git a/include/uapi/linux/securebits.h b/include/uapi/linux/securebits.h
+index 985aac9e..35ac35ce 100644
+--- a/include/uapi/linux/securebits.h
++++ b/include/uapi/linux/securebits.h
+@@ -43,9 +43,18 @@
+ #define SECBIT_KEEP_CAPS	(issecure_mask(SECURE_KEEP_CAPS))
+ #define SECBIT_KEEP_CAPS_LOCKED (issecure_mask(SECURE_KEEP_CAPS_LOCKED))
+ 
++/* When set, a process cannot add new capabilities to its ambient set. */
++#define SECURE_NO_CAP_AMBIENT_RAISE		6
++#define SECURE_NO_CAP_AMBIENT_RAISE_LOCKED	7  /* make bit-6 immutable */
++
++#define SECBIT_NO_CAP_AMBIENT_RAISE (issecure_mask(SECURE_NO_CAP_AMBIENT_RAISE))
++#define SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED \
++			(issecure_mask(SECURE_NO_CAP_AMBIENT_RAISE_LOCKED))
++
+ #define SECURE_ALL_BITS		(issecure_mask(SECURE_NOROOT) | \
+ 				 issecure_mask(SECURE_NO_SETUID_FIXUP) | \
+-				 issecure_mask(SECURE_KEEP_CAPS))
++				 issecure_mask(SECURE_KEEP_CAPS) | \
++				 issecure_mask(SECURE_NO_CAP_AMBIENT_RAISE))
+ #define SECURE_ALL_LOCKS	(SECURE_ALL_BITS << 1)
+ 
+ #endif /* _UAPI_LINUX_SECUREBITS_H */
+diff --git a/kernel/sys_ni.c b/kernel/sys_ni.c
+index 7e7fc0a0..2a02c84c 100644
+--- a/kernel/sys_ni.c
++++ b/kernel/sys_ni.c
+@@ -212,3 +212,4 @@ cond_syscall(sys_kcmp);
+ 
+ /* operate on Secure Computing state */
+ cond_syscall(sys_seccomp);
++cond_syscall(sys_memfd_create);
+diff --git a/mm/shmem.c b/mm/shmem.c
+index e682f543..126f88f0 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -66,6 +66,7 @@ static struct vfsmount *shm_mnt;
+ #include <linux/highmem.h>
+ #include <linux/seq_file.h>
+ #include <linux/magic.h>
++#include <linux/syscalls.h>
+ 
+ #include <asm/uaccess.h>
+ #include <asm/pgtable.h>
+@@ -3103,3 +3104,62 @@ struct page *shmem_read_mapping_page_gfp(struct address_space *mapping,
+ #endif
+ }
+ EXPORT_SYMBOL_GPL(shmem_read_mapping_page_gfp);
++
++#ifdef CONFIG_SHMEM
++#define MFD_CLOEXEC		0x0001U
++#define MFD_ALLOW_SEALING	0x0002U
++#define MFD_NAME_PREFIX		"memfd:"
++#define MFD_NAME_PREFIX_LEN	(sizeof(MFD_NAME_PREFIX) - 1)
++#define MFD_NAME_MAX_LEN	(NAME_MAX - MFD_NAME_PREFIX_LEN)
++
++SYSCALL_DEFINE2(memfd_create,
++		const char __user *, uname,
++		unsigned int, flags)
++{
++	struct file *file;
++	int fd, error;
++	char *name;
++	long len;
++
++	if (flags & ~(unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING))
++		return -EINVAL;
++
++	name = kmalloc(MFD_NAME_MAX_LEN + MFD_NAME_PREFIX_LEN + 1, GFP_KERNEL);
++	if (!name)
++		return -ENOMEM;
++
++	strcpy(name, MFD_NAME_PREFIX);
++	len = strncpy_from_user(&name[MFD_NAME_PREFIX_LEN], uname,
++				MFD_NAME_MAX_LEN + 1);
++	if (len < 0) {
++		error = len;
++		goto err_name;
++	}
++	if (len > MFD_NAME_MAX_LEN) {
++		error = -EINVAL;
++		goto err_name;
++	}
++
++	fd = get_unused_fd_flags((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0);
++	if (fd < 0) {
++		error = fd;
++		goto err_name;
++	}
++
++	file = shmem_file_setup(name, 0, VM_NORESERVE, 0);
++	if (IS_ERR(file)) {
++		error = PTR_ERR(file);
++		goto err_fd;
++	}
++	file->f_flags |= O_RDWR | O_LARGEFILE;
++	fd_install(fd, file);
++	kfree(name);
++	return fd;
++
++err_fd:
++	put_unused_fd(fd);
++err_name:
++	kfree(name);
++	return error;
++}
++#endif
+diff --git a/security/commoncap.c b/security/commoncap.c
+index f2ad12ea..48242e2d 100644
+--- a/security/commoncap.c
++++ b/security/commoncap.c
+@@ -288,6 +288,13 @@ int cap_capset(struct cred *new,
+ 	new->cap_effective   = *effective;
+ 	new->cap_inheritable = *inheritable;
+ 	new->cap_permitted   = *permitted;
++
++	/*
++	 * Mask off ambient bits that are no longer both permitted and
++	 * inheritable.
++	 */
++	new->cap_ambient = cap_intersect(new->cap_ambient,
++					 cap_intersect(*permitted, *inheritable));
+ 	return 0;
+ }
+ 
+@@ -297,6 +304,7 @@ int cap_capset(struct cred *new,
+ static inline void bprm_clear_caps(struct linux_binprm *bprm)
+ {
+ 	cap_clear(bprm->cred->cap_permitted);
++	cap_clear(bprm->cred->cap_ambient);
+ 	bprm->cap_effective = false;
+ }
+ 
+@@ -499,10 +507,13 @@ int cap_bprm_set_creds(struct linux_binprm *bprm)
+ {
+ 	const struct cred *old = current_cred();
+ 	struct cred *new = bprm->cred;
+-	bool effective, has_cap = false;
++	bool effective, has_cap = false, is_setid;
+ 	int ret;
+ 	kuid_t root_uid;
+ 
++	if (WARN_ON(!cap_ambient_invariant_ok(old)))
++		return -EPERM;
++
+ 	effective = false;
+ 	ret = get_file_caps(bprm, &effective, &has_cap);
+ 	if (ret < 0)
+@@ -547,9 +558,8 @@ skip:
+ 	 *
+ 	 * In addition, if NO_NEW_PRIVS, then ensure we get no new privs.
+ 	 */
+-	if ((!uid_eq(new->euid, old->uid) ||
+-	     !gid_eq(new->egid, old->gid) ||
+-	     !cap_issubset(new->cap_permitted, old->cap_permitted)) &&
++	is_setid = !uid_eq(new->euid, old->uid) || !gid_eq(new->egid, old->gid);
++	if ((is_setid || !cap_issubset(new->cap_permitted, old->cap_permitted)) &&
+ 	    bprm->unsafe & ~LSM_UNSAFE_PTRACE_CAP) {
+ 		/* downgrade; they get no more than they had, and maybe less */
+ 		if (!capable(CAP_SETUID) ||
+@@ -564,10 +574,17 @@ skip:
+ 	new->suid = new->fsuid = new->euid;
+ 	new->sgid = new->fsgid = new->egid;
+ 
++	/* File caps or setid cancels ambient. */
++	if (has_cap || is_setid)
++		cap_clear(new->cap_ambient);
++	else
++		new->cap_ambient = old->cap_ambient;
++
++	new->cap_permitted = cap_combine(new->cap_permitted, new->cap_ambient);
+ 	if (effective)
+ 		new->cap_effective = new->cap_permitted;
+ 	else
+-		cap_clear(new->cap_effective);
++		new->cap_effective = new->cap_ambient;
+ 	bprm->cap_effective = effective;
+ 
+ 	/*
+@@ -720,6 +737,7 @@ static inline void cap_emulate_setxuid(struct cred *new, const struct cred *old)
+ 	    !issecure(SECURE_KEEP_CAPS)) {
+ 		cap_clear(new->cap_permitted);
+ 		cap_clear(new->cap_effective);
++		cap_clear(new->cap_ambient);
+ 	}
+ 	if (uid_eq(old->euid, root_uid) && !uid_eq(new->euid, root_uid))
+ 		cap_clear(new->cap_effective);
+@@ -951,6 +969,40 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
+ 			new->securebits &= ~issecure_mask(SECURE_KEEP_CAPS);
+ 		goto changed;
+ 
++	case PR_CAP_AMBIENT:
++		if (arg2 == PR_CAP_AMBIENT_CLEAR_ALL) {
++			if (arg3 | arg4 | arg5) {
++				error = -EINVAL;
++				goto error;
++			}
++			cap_clear(new->cap_ambient);
++			goto changed;
++		}
++		if (!cap_valid(arg3) || arg4 || arg5) {
++			error = -EINVAL;
++			goto error;
++		}
++		switch (arg2) {
++		case PR_CAP_AMBIENT_IS_SET:
++			error = !!cap_raised(new->cap_ambient, arg3);
++			goto no_change;
++		case PR_CAP_AMBIENT_LOWER:
++			cap_lower(new->cap_ambient, arg3);
++			goto changed;
++		case PR_CAP_AMBIENT_RAISE:
++			if (issecure(SECURE_NO_CAP_AMBIENT_RAISE) ||
++			    !cap_raised(new->cap_permitted, arg3) ||
++			    !cap_raised(new->cap_inheritable, arg3)) {
++				error = -EPERM;
++				goto error;
++			}
++			cap_raise(new->cap_ambient, arg3);
++			goto changed;
++		default:
++			error = -EINVAL;
++			goto error;
++		}
++
+ 	default:
+ 		/* No functionality available - continue with default */
+ 		error = -ENOSYS;

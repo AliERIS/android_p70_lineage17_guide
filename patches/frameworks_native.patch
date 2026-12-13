@@ -1,0 +1,287 @@
+diff --git a/libs/binder/Parcel.cpp b/libs/binder/Parcel.cpp
+index 5a82583..704fcd4 100644
+--- a/libs/binder/Parcel.cpp
++++ b/libs/binder/Parcel.cpp
+@@ -2986,6 +2986,8 @@ void Parcel::initState()
+     mOpenAshmemSize = 0;
+     mWorkSourceRequestHeaderPosition = 0;
+     mRequestHeaderPresent = false;
++    static_assert(sizeof(Parcel) == (sizeof(void*) == 8 ? 104 : 52),
++                  "Keep Parcel size compatible with Oreo/Pie vendor blobs");
+ 
+     // racing multiple init leads only to multiple identical write
+     if (gMaxFds == 0) {
+diff --git a/libs/binder/include/binder/Parcel.h b/libs/binder/include/binder/Parcel.h
+index 5444d9e..82ae603 100644
+--- a/libs/binder/include/binder/Parcel.h
++++ b/libs/binder/include/binder/Parcel.h
+@@ -486,14 +486,12 @@ private:
+     size_t              mObjectsSize;
+     size_t              mObjectsCapacity;
+     mutable size_t      mNextObjectHint;
+-    mutable bool        mObjectsSorted;
+-
+-    mutable bool        mRequestHeaderPresent;
+-    mutable size_t      mWorkSourceRequestHeaderPosition;
+-
+-    mutable bool        mFdsKnown;
+-    mutable bool        mHasFds;
+-    bool                mAllowFds;
++    mutable uint32_t    mObjectsSorted : 1;
++    mutable uint32_t    mFdsKnown : 1;
++    mutable uint32_t    mHasFds : 1;
++    uint32_t            mAllowFds : 1;
++    mutable uint32_t    mRequestHeaderPresent : 1;
++    mutable uint32_t    mWorkSourceRequestHeaderPosition : 27;
+ 
+     release_func        mOwner;
+     void*               mOwnerCookie;
+diff --git a/libs/gui/BufferItemConsumer.cpp b/libs/gui/BufferItemConsumer.cpp
+index f50bc20..d5db90c 100644
+--- a/libs/gui/BufferItemConsumer.cpp
++++ b/libs/gui/BufferItemConsumer.cpp
+@@ -47,6 +47,18 @@ BufferItemConsumer::BufferItemConsumer(
+     }
+ }
+ 
++BufferItemConsumer::BufferItemConsumer(
++        const sp<IGraphicBufferConsumer>& consumer, uint32_t consumerUsage,
++        int bufferCount, bool controlledByApp) :
++    BufferItemConsumer(consumer, static_cast<uint64_t>(consumerUsage),
++            bufferCount, controlledByApp)
++{
++}
++
++void BufferItemConsumer::setName(const String8& name) {
++    ConsumerBase::setName(name);
++}
++
+ BufferItemConsumer::~BufferItemConsumer() {}
+ 
+ void BufferItemConsumer::setBufferFreedListener(
+diff --git a/libs/gui/BufferQueue.cpp b/libs/gui/BufferQueue.cpp
+index 5fb3f0b..92f000e 100644
+--- a/libs/gui/BufferQueue.cpp
++++ b/libs/gui/BufferQueue.cpp
+@@ -106,6 +106,12 @@ void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
+     *outConsumer = consumer;
+ }
+ 
++void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
++        sp<IGraphicBufferConsumer>* outConsumer,
++        const sp<IGraphicBufferAlloc>& /* allocator */) {
++    createBufferQueue(outProducer, outConsumer, false);
++}
++
+ #ifndef NO_BUFFERHUB
+ void BufferQueue::createBufferHubQueue(sp<IGraphicBufferProducer>* outProducer,
+                                        sp<IGraphicBufferConsumer>* outConsumer) {
+diff --git a/libs/gui/SurfaceComposerClient.cpp b/libs/gui/SurfaceComposerClient.cpp
+index def9fe9..0aa9507 100644
+--- a/libs/gui/SurfaceComposerClient.cpp
++++ b/libs/gui/SurfaceComposerClient.cpp
+@@ -537,6 +537,10 @@ sp<IBinder> SurfaceComposerClient::getInternalDisplayToken() {
+     return ComposerService::getComposerService()->getInternalDisplayToken();
+ }
+ 
++sp<IBinder> SurfaceComposerClient::getBuiltInDisplay(int32_t id) {
++    return id == 0 ? getInternalDisplayToken() : nullptr;
++}
++
+ void SurfaceComposerClient::Transaction::setAnimationTransaction() {
+     mAnimation = true;
+ }
+diff --git a/libs/gui/include/gui/BufferItemConsumer.h b/libs/gui/include/gui/BufferItemConsumer.h
+index a905610..e633128 100644
+--- a/libs/gui/include/gui/BufferItemConsumer.h
++++ b/libs/gui/include/gui/BufferItemConsumer.h
+@@ -54,6 +54,11 @@ class BufferItemConsumer: public ConsumerBase
+     BufferItemConsumer(const sp<IGraphicBufferConsumer>& consumer,
+             uint64_t consumerUsage, int bufferCount = DEFAULT_MAX_BUFFERS,
+             bool controlledByApp = false);
++    BufferItemConsumer(const sp<IGraphicBufferConsumer>& consumer,
++            uint32_t consumerUsage, int bufferCount,
++            bool controlledByApp);
++
++    void setName(const String8& name);
+ 
+     ~BufferItemConsumer() override;
+ 
+diff --git a/libs/gui/include/gui/BufferQueue.h b/libs/gui/include/gui/BufferQueue.h
+index da95274..cfc35cb 100644
+--- a/libs/gui/include/gui/BufferQueue.h
++++ b/libs/gui/include/gui/BufferQueue.h
+@@ -25,6 +25,8 @@
+ 
+ namespace android {
+ 
++class IGraphicBufferAlloc;
++
+ class BufferQueue {
+ public:
+     // BufferQueue will keep track of at most this value of buffers.
+@@ -79,6 +81,10 @@ public:
+             sp<IGraphicBufferConsumer>* outConsumer,
+             bool consumerIsSurfaceFlinger = false);
+ 
++    static void createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
++            sp<IGraphicBufferConsumer>* outConsumer,
++            const sp<IGraphicBufferAlloc>& allocator);
++
+ #ifndef NO_BUFFERHUB
+     // Creates an IGraphicBufferProducer and IGraphicBufferConsumer pair backed by BufferHub.
+     static void createBufferHubQueue(sp<IGraphicBufferProducer>* outProducer,
+diff --git a/libs/gui/include/gui/SurfaceComposerClient.h b/libs/gui/include/gui/SurfaceComposerClient.h
+index 0e17c7b..0e3444b 100644
+--- a/libs/gui/include/gui/SurfaceComposerClient.h
++++ b/libs/gui/include/gui/SurfaceComposerClient.h
+@@ -259,6 +259,7 @@ public:
+     //! Get token for a physical display given its stable ID
+     static sp<IBinder> getPhysicalDisplayToken(PhysicalDisplayId displayId);
+     static sp<IBinder> getInternalDisplayToken();
++    static sp<IBinder> getBuiltInDisplay(int32_t id);
+ 
+     static status_t enableVSyncInjections(bool enable);
+ 
+diff --git a/libs/ui/Fence.cpp b/libs/ui/Fence.cpp
+index 4ce891e..4792cb5 100644
+--- a/libs/ui/Fence.cpp
++++ b/libs/ui/Fence.cpp
+@@ -45,6 +45,8 @@ Fence::Fence(base::unique_fd fenceFd) :
+     mFenceFd(std::move(fenceFd)) {
+ }
+ 
++Fence::~Fence() = default;
++
+ status_t Fence::wait(int timeout) {
+     ATRACE_CALL();
+     if (mFenceFd == -1) {
+diff --git a/libs/ui/GraphicBuffer.cpp b/libs/ui/GraphicBuffer.cpp
+index 3fc6a2d..b4c1f58 100644
+--- a/libs/ui/GraphicBuffer.cpp
++++ b/libs/ui/GraphicBuffer.cpp
+@@ -80,6 +80,12 @@ GraphicBuffer::GraphicBuffer()
+ }
+ 
+ // deprecated
++GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
++        PixelFormat inFormat, uint32_t inUsage)
++    : GraphicBuffer(inWidth, inHeight, inFormat, 1, static_cast<uint64_t>(inUsage), "<Unknown>")
++{
++}
++
+ GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
+         PixelFormat inFormat, uint32_t inUsage, std::string requestorName)
+     : GraphicBuffer(inWidth, inHeight, inFormat, 1, static_cast<uint64_t>(inUsage), requestorName)
+@@ -103,6 +109,27 @@ GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
+ {
+ }
+ 
++// deprecated 7-arg overload for legacy MTK camera blobs (libcam_utils.so)
++GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
++        PixelFormat inFormat, uint32_t inUsage, uint32_t inStride,
++        native_handle_t* inHandle, bool keepOwnership)
++    : GraphicBuffer(inWidth, inHeight, inFormat, 1, inUsage, inStride,
++            inHandle, keepOwnership)
++{
++}
++
++// deprecated ANativeWindowBuffer overload for legacy MTK camera blobs (libmmsdkservice.feature.so)
++GraphicBuffer::GraphicBuffer(ANativeWindowBuffer* buffer, bool keepOwnership)
++    : GraphicBuffer(buffer->handle, keepOwnership ? TAKE_HANDLE : WRAP_HANDLE,
++            static_cast<uint32_t>(buffer->width),
++            static_cast<uint32_t>(buffer->height),
++            buffer->format,
++            static_cast<uint32_t>(buffer->layerCount),
++            buffer->usage,
++            static_cast<uint32_t>(buffer->stride))
++{
++}
++
+ GraphicBuffer::GraphicBuffer(const native_handle_t* inHandle, HandleWrapMethod method,
+                              uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
+                              uint32_t inLayerCount, uint64_t inUsage, uint32_t inStride)
+@@ -259,6 +286,10 @@ status_t GraphicBuffer::initWithHandle(const native_handle_t* inHandle, HandleWr
+     return NO_ERROR;
+ }
+ 
++status_t GraphicBuffer::lock(uint32_t inUsage, void** vaddr) {
++    return lock(inUsage, vaddr, nullptr, nullptr);
++}
++
+ status_t GraphicBuffer::lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel,
+                              int32_t* outBytesPerStride) {
+     const Rect lockBounds(width, height);
+diff --git a/libs/ui/GraphicBufferMapper.cpp b/libs/ui/GraphicBufferMapper.cpp
+index 25b7247..3f00d68 100644
+--- a/libs/ui/GraphicBufferMapper.cpp
++++ b/libs/ui/GraphicBufferMapper.cpp
+@@ -105,6 +105,11 @@ status_t GraphicBufferMapper::freeBuffer(buffer_handle_t handle)
+     return NO_ERROR;
+ }
+ 
++status_t GraphicBufferMapper::lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds,
++                                   void** vaddr) {
++    return lockAsync(handle, usage, bounds, vaddr, -1, nullptr, nullptr);
++}
++
+ status_t GraphicBufferMapper::lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds,
+                                    void** vaddr, int32_t* outBytesPerPixel,
+                                    int32_t* outBytesPerStride) {
+diff --git a/libs/ui/include/ui/Fence.h b/libs/ui/include/ui/Fence.h
+index 6efecd3..74efef6 100644
+--- a/libs/ui/include/ui/Fence.h
++++ b/libs/ui/include/ui/Fence.h
+@@ -144,7 +144,7 @@ public:
+ private:
+     // Only allow instantiation using ref counting.
+     friend class LightRefBase<Fence>;
+-    ~Fence() = default;
++    ~Fence();
+ 
+     base::unique_fd mFenceFd;
+ };
+diff --git a/libs/ui/include/ui/GraphicBuffer.h b/libs/ui/include/ui/GraphicBuffer.h
+index c195342..8be0d32 100644
+--- a/libs/ui/include/ui/GraphicBuffer.h
++++ b/libs/ui/include/ui/GraphicBuffer.h
+@@ -145,7 +145,13 @@ public:
+             uint32_t inLayerCount, uint32_t inUsage, uint32_t inStride,
+             native_handle_t* inHandle, bool keepOwnership);
+     GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
+-            uint32_t inUsage, std::string requestorName = "<Unknown>");
++            uint32_t inUsage, uint32_t inStride,
++            native_handle_t* inHandle, bool keepOwnership);
++    GraphicBuffer(ANativeWindowBuffer* buffer, bool keepOwnership);
++    GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
++            uint32_t inUsage);
++    GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
++            uint32_t inUsage, std::string requestorName);
+ 
+ #ifndef LIBUI_IN_VNDK
+     // Create a GraphicBuffer from an existing BufferHubBuffer.
+@@ -181,7 +187,8 @@ public:
+ 
+     // For the following two lock functions, if bytesPerStride or bytesPerPixel
+     // are unknown or variable, -1 will be returned
+-    status_t lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel = nullptr,
++    status_t lock(uint32_t inUsage, void** vaddr);
++    status_t lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel,
+                   int32_t* outBytesPerStride = nullptr);
+     status_t lock(uint32_t inUsage, const Rect& rect, void** vaddr,
+                   int32_t* outBytesPerPixel = nullptr, int32_t* outBytesPerStride = nullptr);
+diff --git a/libs/ui/include/ui/GraphicBufferMapper.h b/libs/ui/include/ui/GraphicBufferMapper.h
+index 2461454..06fe42a 100644
+--- a/libs/ui/include/ui/GraphicBufferMapper.h
++++ b/libs/ui/include/ui/GraphicBufferMapper.h
+@@ -60,8 +60,9 @@ public:
+     void getTransportSize(buffer_handle_t handle,
+             uint32_t* outTransportNumFds, uint32_t* outTransportNumInts);
+ 
++    status_t lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds, void** vaddr);
+     status_t lock(buffer_handle_t handle, uint32_t usage, const Rect& bounds, void** vaddr,
+-                  int32_t* outBytesPerPixel = nullptr, int32_t* outBytesPerStride = nullptr);
++                  int32_t* outBytesPerPixel, int32_t* outBytesPerStride = nullptr);
+ 
+     status_t lockYCbCr(buffer_handle_t handle,
+             uint32_t usage, const Rect& bounds, android_ycbcr *ycbcr);

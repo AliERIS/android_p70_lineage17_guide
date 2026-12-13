@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+    <project name="AliERIS/android_device_lenovo_p70"
+             path="device/lenovo/p70"
+             remote="github"
+             revision="lineage-17.1" />
+
+    <project name="AliERIS/android_hardware_lenovo_p70"
+             path="hardware/lenovo/p70"
+             remote="github"
+             revision="lineage-17.1" />
+
+    <project name="AliERIS/proprietary_vendor_lenovo_p70"
+             path="vendor/lenovo/p70"
+             remote="github"
+             revision="lineage-17.1" />
+
+    <project name="AliERIS/android_kernel_lenovo_pisety"
+             path="kernel/lenovo/p70"
+             remote="github"
+             revision="lineage-17.1" />
+</manifest>

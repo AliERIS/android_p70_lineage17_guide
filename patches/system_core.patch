@@ -1,0 +1,554 @@
+diff --git a/adb/adb.h b/adb/adb.h
+index 9324cee..97cffcb 100644
+--- a/adb/adb.h
++++ b/adb/adb.h
+@@ -214,6 +214,7 @@ extern const char* adb_device_banner;
+ #define ABB_ARG_DELIMETER ('\0')
+ 
+ #if !ADB_HOST
++#define USB_ADB_PATH "/dev/android_adb"
+ #define USB_FFS_ADB_PATH "/dev/usb-ffs/adb/"
+ #define USB_FFS_ADB_EP(x) USB_FFS_ADB_PATH #x
+ 
+diff --git a/adb/daemon/include/adbd/usb.h b/adb/daemon/include/adbd/usb.h
+index fca3c58..38761b1 100644
+--- a/adb/daemon/include/adbd/usb.h
++++ b/adb/daemon/include/adbd/usb.h
+@@ -47,6 +47,9 @@ struct usb_handle {
+     void (*kick)(usb_handle* h);
+     void (*close)(usb_handle* h);
+ 
++    // Legacy f_adb
++    android::base::unique_fd adb_fd;
++
+     // FunctionFS
+     android::base::unique_fd control;
+     android::base::unique_fd bulk_out;  // "out" from the host's perspective => source for adbd
+diff --git a/adb/daemon/main.cpp b/adb/daemon/main.cpp
+index 8521b5f..832be1d 100644
+--- a/adb/daemon/main.cpp
++++ b/adb/daemon/main.cpp
+@@ -220,7 +220,8 @@ int adbd_main(int server_port) {
+     bool is_usb = false;
+ 
+ #if defined(__ANDROID__)
+-    if (access(USB_FFS_ADB_EP0, F_OK) == 0) {
++    if (access(USB_FFS_ADB_EP0, F_OK) == 0 || access(USB_ADB_PATH, F_OK) == 0 ||
++        access("/dev/android", F_OK) == 0) {
+         // Listen on USB.
+         usb_init();
+         is_usb = true;
+diff --git a/adb/daemon/usb.cpp b/adb/daemon/usb.cpp
+index 1abae87..b9def1d 100644
+--- a/adb/daemon/usb.cpp
++++ b/adb/daemon/usb.cpp
+@@ -738,6 +738,12 @@ static void usb_ffs_open_thread() {
+ }
+ 
+ void usb_init() {
++    if (access(USB_FFS_ADB_EP0, F_OK) != 0 &&
++        (access(USB_ADB_PATH, F_OK) == 0 || access("/dev/android", F_OK) == 0)) {
++        usb_init_legacy();
++        return;
++    }
++
+     bool use_nonblocking = android::base::GetBoolProperty(
+             "persist.adb.nonblocking_ffs",
+             android::base::GetBoolProperty("ro.adb.nonblocking_ffs", true));
+diff --git a/adb/daemon/usb_legacy.cpp b/adb/daemon/usb_legacy.cpp
+index fe80e7d..0b4058e 100644
+--- a/adb/daemon/usb_legacy.cpp
++++ b/adb/daemon/usb_legacy.cpp
+@@ -296,11 +296,134 @@ usb_handle* create_usb_handle(unsigned num_bufs, unsigned io_size) {
+     return h;
+ }
+ 
++static void usb_adb_open_thread(usb_handle* usb) {
++    adb_thread_setname("usb adb open");
++
++    while (true) {
++        std::unique_lock<std::mutex> lock(usb->lock);
++        while (!usb->open_new_connection) {
++            usb->notify.wait(lock);
++        }
++        usb->open_new_connection = false;
++        lock.unlock();
++
++        int fd = -1;
++        D("[ usb_adb_open_thread - opening device ]");
++        do {
++            fd = unix_open(USB_ADB_PATH, O_RDWR | O_CLOEXEC);
++            if (fd < 0) {
++                fd = unix_open("/dev/android", O_RDWR | O_CLOEXEC);
++            }
++            if (fd < 0) {
++                std::this_thread::sleep_for(1s);
++            }
++        } while (fd < 0);
++        D("[ opening device succeeded ]");
++
++        usb->adb_fd.reset(fd);
++
++        D("[ usb_adb_open_thread - registering device ]");
++        register_usb_transport(usb, nullptr, nullptr, 1);
++    }
++
++    abort();
++}
++
++static int usb_adb_write(usb_handle* h, const void* data, int len) {
++    D("about to write (fd=%d, len=%d)", h->adb_fd.get(), len);
++
++    const char* buf = static_cast<const char*>(data);
++    int orig_len = len;
++    while (len > 0) {
++        int write_len = std::min(4096, len);
++        int n = unix_write(h->adb_fd.get(), buf, write_len);
++        if (n != write_len) {
++            D("ERROR: fd = %d, n = %d, errno = %d (%s)", h->adb_fd.get(), n, errno, strerror(errno));
++            return -1;
++        }
++        if (h->kicked) {
++            D("usb_adb_write finished due to kicked");
++            return -1;
++        }
++        buf += n;
++        len -= n;
++    }
++
++    D("[ done fd=%d ]", h->adb_fd.get());
++    return orig_len;
++}
++
++static int usb_adb_read(usb_handle* h, void* data, int len, bool allow_partial) {
++    D("about to read (fd=%d, len=%d)", h->adb_fd.get(), len);
++
++    char* buf = static_cast<char*>(data);
++    int orig_len = len;
++    int count = 0;
++    while (len > 0) {
++        int bytes_to_read = std::min(4096, len);
++        int n = unix_read(h->adb_fd.get(), buf, bytes_to_read);
++        if (n < 0 || (!allow_partial && n != bytes_to_read)) {
++            D("ERROR: fd = %d, n = %d, errno = %d (%s)", h->adb_fd.get(), n, errno, strerror(errno));
++            return -1;
++        }
++        if (h->kicked) {
++            D("usb_adb_read finished due to kicked");
++            return -1;
++        }
++        buf += n;
++        len -= n;
++        count += n;
++        if (allow_partial && n < bytes_to_read) {
++            orig_len = count;
++            break;
++        }
++    }
++
++    D("[ done fd=%d ]", h->adb_fd.get());
++    return orig_len;
++}
++
++static void usb_adb_kick(usb_handle* h) {
++    D("usb_adb_kick");
++    h->kicked = true;
++    TEMP_FAILURE_RETRY(dup2(dummy_fd.get(), h->adb_fd.get()));
++}
++
++static void usb_adb_close(usb_handle* h) {
++    h->kicked = false;
++    h->adb_fd.reset();
++    h->lock.lock();
++    h->open_new_connection = true;
++    h->lock.unlock();
++    h->notify.notify_one();
++}
++
++static usb_handle* create_legacy_adb_handle() {
++    usb_handle* h = new usb_handle();
++    h->write = usb_adb_write;
++    h->read = usb_adb_read;
++    h->kick = usb_adb_kick;
++    h->close = usb_adb_close;
++    return h;
++}
++
+ void usb_init_legacy() {
+-    D("[ usb_init - using legacy FunctionFS ]");
+     dummy_fd.reset(adb_open("/dev/null", O_WRONLY | O_CLOEXEC));
+     CHECK_NE(-1, dummy_fd.get());
+ 
++    if (access(USB_FFS_ADB_EP0, F_OK) != 0 &&
++        (access(USB_ADB_PATH, F_OK) == 0 || access("/dev/android", F_OK) == 0)) {
++        D("[ usb_init - using legacy f_adb ]");
++        // Keep /dev/android_adb_enable open so the legacy f_adb gadget driver stays enabled.
++        static int adb_enable_fd = unix_open("/dev/android_adb_enable", O_RDWR | O_CLOEXEC);
++        if (adb_enable_fd < 0) {
++            D("failed to open /dev/android_adb_enable");
++        }
++        std::thread(usb_adb_open_thread, create_legacy_adb_handle()).detach();
++        return;
++    }
++
++    D("[ usb_init - using legacy FunctionFS ]");
+     std::thread(usb_legacy_ffs_open_thread, create_usb_handle(USB_FFS_NUM_BUFS, USB_FFS_BULK_SIZE))
+             .detach();
+ }
+diff --git a/fs_mgr/fs_mgr.cpp b/fs_mgr/fs_mgr.cpp
+index f2d34c7..1411ed8 100644
+--- a/fs_mgr/fs_mgr.cpp
++++ b/fs_mgr/fs_mgr.cpp
+@@ -1773,3 +1773,61 @@ std::string fs_mgr_get_super_partition_name(int slot) {
+     }
+     return LP_METADATA_DEFAULT_PARTITION_NAME;
+ }
++
++struct legacy_fstab_rec {
++    char* blk_device;
++    char* mount_point;
++    char* fs_type;
++};
++
++struct legacy_fstab {
++    int num_entries;
++    struct legacy_fstab_rec* recs;
++    char* fstab_filename;
++};
++
++extern "C" struct legacy_fstab* fs_mgr_read_fstab(const char* fstab_path) {
++    if (!fstab_path) return nullptr;
++    android::fs_mgr::Fstab vec;
++    if (!android::fs_mgr::ReadFstabFromFile(fstab_path, &vec)) {
++        return nullptr;
++    }
++    auto* out = static_cast<legacy_fstab*>(calloc(1, sizeof(legacy_fstab)));
++    if (!out) return nullptr;
++    out->num_entries = static_cast<int>(vec.size());
++    out->recs = static_cast<legacy_fstab_rec*>(calloc(vec.size(), sizeof(legacy_fstab_rec)));
++    if (!out->recs) {
++        free(out);
++        return nullptr;
++    }
++    out->fstab_filename = strdup(fstab_path);
++    for (size_t i = 0; i < vec.size(); ++i) {
++        out->recs[i].blk_device = strdup(vec[i].blk_device.c_str());
++        out->recs[i].mount_point = strdup(vec[i].mount_point.c_str());
++        out->recs[i].fs_type = strdup(vec[i].fs_type.c_str());
++    }
++    return out;
++}
++
++extern "C" struct legacy_fstab_rec* fs_mgr_get_entry_for_mount_point(struct legacy_fstab* fstab,
++                                                                     const char* path) {
++    if (!fstab || !path) return nullptr;
++    for (int i = 0; i < fstab->num_entries; ++i) {
++        if (fstab->recs[i].mount_point && strcmp(fstab->recs[i].mount_point, path) == 0) {
++            return &fstab->recs[i];
++        }
++    }
++    return nullptr;
++}
++
++extern "C" void fs_mgr_free_fstab(struct legacy_fstab* fstab) {
++    if (!fstab) return;
++    for (int i = 0; i < fstab->num_entries; ++i) {
++        free(fstab->recs[i].blk_device);
++        free(fstab->recs[i].mount_point);
++        free(fstab->recs[i].fs_type);
++    }
++    free(fstab->recs);
++    free(fstab->fstab_filename);
++    free(fstab);
++}
+diff --git a/gatekeeperd/Android.bp b/gatekeeperd/Android.bp
+index 2b7db79..aa8ce0d 100644
+--- a/gatekeeperd/Android.bp
++++ b/gatekeeperd/Android.bp
+@@ -21,6 +21,7 @@ cc_binary {
+         "-Wextra",
+         "-Werror",
+         "-Wunused",
++        "-DUSE_SOFT_GATEKEEPER",
+     ],
+     srcs: [
+         "SoftGateKeeperDevice.cpp",
+diff --git a/gatekeeperd/gatekeeperd.cpp b/gatekeeperd/gatekeeperd.cpp
+index 5451819..a2d4661 100644
+--- a/gatekeeperd/gatekeeperd.cpp
++++ b/gatekeeperd/gatekeeperd.cpp
+@@ -61,7 +61,11 @@ class GateKeeperProxy : public BnGateKeeperService {
+ public:
+     GateKeeperProxy() {
+         clear_state_if_needed_done = false;
++#ifdef USE_SOFT_GATEKEEPER
++        hw_device = nullptr;
++#else
+         hw_device = IGatekeeper::getService();
++#endif
+         is_running_gsi = android::base::GetBoolProperty(android::gsi::kGsiBootedProp, false);
+ 
+         if (hw_device == nullptr) {
+diff --git a/healthd/healthd_mode_charger.cpp b/healthd/healthd_mode_charger.cpp
+index 0e5aa4f..af56be9 100644
+--- a/healthd/healthd_mode_charger.cpp
++++ b/healthd/healthd_mode_charger.cpp
+@@ -85,6 +85,8 @@ char* locale;
+ #define LOGW(x...) KLOG_WARNING("charger", x);
+ #define LOGV(x...) KLOG_DEBUG("charger", x);
+ 
++#define BRIGHTNESS_PATH "/sys/class/leds/lcd-backlight/brightness"
++
+ // Resources in /product/etc/res overrides resources in /res.
+ // If the device is using the Generic System Image (GSI), resources may exist in
+ // both paths.
+@@ -322,6 +324,7 @@ static void update_screen_state(charger* charger, int64_t now) {
+ 
+ #ifndef CHARGER_DISABLE_INIT_BLANK
+         healthd_draw->blank_screen(true);
++        base::WriteStringToFile("0", BRIGHTNESS_PATH);
+         charger->screen_blanked = true;
+ #endif
+     }
+@@ -331,6 +334,7 @@ static void update_screen_state(charger* charger, int64_t now) {
+         reset_animation(batt_anim);
+         charger->next_screen_transition = -1;
+         healthd_draw->blank_screen(true);
++        base::WriteStringToFile("0", BRIGHTNESS_PATH);
+         charger->screen_blanked = true;
+         LOGV("[%" PRId64 "] animation done\n", now);
+         if (charger->charger_connected) request_suspend(true);
+@@ -341,6 +345,7 @@ static void update_screen_state(charger* charger, int64_t now) {
+ 
+     if (charger->screen_blanked) {
+         healthd_draw->blank_screen(false);
++        base::WriteStringToFile("100", BRIGHTNESS_PATH);
+         charger->screen_blanked = false;
+     }
+ 
+@@ -469,6 +474,7 @@ static void process_key(charger* charger, int code, int64_t now) {
+                    accordingly. */
+                 if (property_get_bool("ro.enable_boot_charger_mode", false)) {
+                     LOGW("[%" PRId64 "] booting from charger mode\n", now);
++                    base::WriteStringToFile("0", BRIGHTNESS_PATH);
+                     property_set("sys.boot_from_charger_mode", "1");
+                 } else {
+                     if (charger->batt_anim->cur_level >= charger->boot_min_cap) {
+diff --git a/init/init.cpp b/init/init.cpp
+index e026b60..b29c8b9 100644
+--- a/init/init.cpp
++++ b/init/init.cpp
+@@ -791,7 +791,8 @@ int SecondStageMain(int argc, char** argv) {
+     am.QueueBuiltinAction(wait_for_coldboot_done_action, "wait_for_coldboot_done");
+     // ... so that we can start queuing up actions that require stuff from /dev.
+     am.QueueBuiltinAction(MixHwrngIntoLinuxRngAction, "MixHwrngIntoLinuxRng");
+-    am.QueueBuiltinAction(SetMmapRndBitsAction, "SetMmapRndBits");
++    // Kernel 3.10.108 lacks /proc/sys/vm/mmap_rnd_bits
++    // am.QueueBuiltinAction(SetMmapRndBitsAction, "SetMmapRndBits");
+     am.QueueBuiltinAction(SetKptrRestrictAction, "SetKptrRestrict");
+     Keychords keychords;
+     am.QueueBuiltinAction(
+diff --git a/liblog/liblog.map.txt b/liblog/liblog.map.txt
+index ce4c53c..53ed998 100644
+--- a/liblog/liblog.map.txt
++++ b/liblog/liblog.map.txt
+@@ -8,6 +8,7 @@ LIBLOG {
+     __android_log_print;
+     __android_log_vprint;
+     __android_log_write;
++    __xlog_buf_printf; # vndk
+   local:
+     *;
+ };
+diff --git a/liblog/logger_write.cpp b/liblog/logger_write.cpp
+index 7fa3f43..9e1b1d4 100644
+--- a/liblog/logger_write.cpp
++++ b/liblog/logger_write.cpp
+@@ -22,6 +22,7 @@
+ 
+ #ifdef __BIONIC__
+ #include <android/set_abort_message.h>
++#include <sys/system_properties.h>
+ #endif
+ 
+ #include <log/event_tag_map.h>
+@@ -704,3 +705,28 @@ int android_get_log_transport() {
+ 
+   return ret;
+ }
++
++#ifndef __unused
++#define __unused __attribute__((__unused__))
++#endif
++struct xlog_record {
++  const char* tag_str;
++  const char* fmt_str;
++  int prio;
++};
++
++LIBLOG_WEAK void __xlog_buf_printf(
++    int bufid __unused, const struct xlog_record* xlog_record, ...) {
++#if !defined(FAKE_LOG_DEVICE) && defined(__BIONIC__)
++  char prop[32] = "0";
++  __system_property_get("ro.disable.xlog", prop);
++  if (!strcmp(prop, "0"))
++#endif
++  {
++    va_list args;
++    va_start(args, xlog_record);
++    __android_log_vprint(xlog_record->prio, xlog_record->tag_str,
++                         xlog_record->fmt_str, args);
++    va_end(args);
++  }
++}
+diff --git a/libnetutils/ifc_utils.c b/libnetutils/ifc_utils.c
+index a098d59..db2da44 100644
+--- a/libnetutils/ifc_utils.c
++++ b/libnetutils/ifc_utils.c
+@@ -24,6 +24,7 @@
+ #include <linux/ipv6_route.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/sockios.h>
++#include <linux/un.h>
+ #include <net/if.h>
+ #include <netdb.h>
+ #include <netinet/in.h>
+@@ -725,3 +726,123 @@ ifc_configure(const char *ifname,
+ 
+     return 0;
+ }
++
++static int ifc_netd_sock_init(void) {
++    int ifc_netd_sock;
++    const int one = 1;
++    struct sockaddr_un netd_addr;
++
++    ifc_netd_sock = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (ifc_netd_sock < 0) {
++        printerr("ifc_netd_sock_init: create socket failed");
++        return -1;
++    }
++
++    setsockopt(ifc_netd_sock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++    memset(&netd_addr, 0, sizeof(netd_addr));
++    netd_addr.sun_family = AF_UNIX;
++    strlcpy(netd_addr.sun_path, "/dev/socket/netd", sizeof(netd_addr.sun_path));
++    if (TEMP_FAILURE_RETRY(connect(ifc_netd_sock,
++                 (const struct sockaddr*)&netd_addr,
++                 sizeof(netd_addr))) != 0) {
++        printerr("ifc_netd_sock_init: connect to netd failed, fd=%d, err: %d(%s)",
++            ifc_netd_sock, errno, strerror(errno));
++        close(ifc_netd_sock);
++        return -1;
++    }
++
++    if (DBG) printerr("ifc_netd_sock_init fd=%d", ifc_netd_sock);
++    return ifc_netd_sock;
++}
++
++int ifc_set_throttle(const char *ifname, int rxKbps, int txKbps) {
++    FILE* fnetd = NULL;
++    int ret = -1;
++    int seq = 1;
++    char rcv_buf[24];
++    int netd_sock = 0;
++
++    ALOGD("enter ifc_set_throttle: ifname = %s, rx = %d kbs, tx = %d kbs", ifname, rxKbps, txKbps);
++
++    netd_sock = ifc_netd_sock_init();
++    if (netd_sock <= 0)
++        goto exit;
++
++    fnetd = fdopen(netd_sock, "r+");
++    if (fnetd == NULL) {
++        ALOGE("open netd socket failed, err:%d(%s)", errno, strerror(errno));
++        close(netd_sock);
++        goto exit;
++    }
++    if (fprintf(fnetd, "%d interface setthrottle %s %d %d", seq, ifname, rxKbps, txKbps) < 0) {
++        goto exit;
++    }
++    if (fputc(0, fnetd) == EOF || fflush(fnetd) != 0) {
++        goto exit;
++    }
++    ret = 0;
++
++    memset(rcv_buf, 0, sizeof(rcv_buf));
++    if (fread(rcv_buf, 1, sizeof(rcv_buf) - 1, fnetd) > 0) {
++        ALOGD("response: %s", rcv_buf);
++    }
++exit:
++    if (fnetd != NULL) {
++        fclose(fnetd);
++    }
++
++    return ret;
++}
++
++#define SIOCSTXQSTATE (SIOCDEVPRIVATE + 0)
++#define SIOCSCCMNICFG (SIOCDEVPRIVATE + 1)
++
++int ifc_set_txq_state(const char *ifname, int state) {
++    struct ifreq ifr;
++    int ret, ctl_sock;
++
++    memset(&ifr, 0, sizeof(struct ifreq));
++    strncpy(ifr.ifr_name, ifname, IFNAMSIZ);
++    ifr.ifr_name[IFNAMSIZ - 1] = 0;
++    ifr.ifr_ifru.ifru_ivalue = state;
++
++    ctl_sock = socket(AF_INET, SOCK_DGRAM, 0);
++    if (ctl_sock < 0) {
++        ALOGE("create ctl socket failed\n");
++        return -1;
++    }
++    ret = ioctl(ctl_sock, SIOCSTXQSTATE, &ifr);
++    if (ret < 0)
++        ALOGE("ifc_set_txq_state failed, err:%d(%s)\n", errno, strerror(errno));
++    else
++        ALOGI("ifc_set_txq_state as %d, ret: %d\n", state, ret);
++
++    close(ctl_sock);
++    return ret;
++}
++
++int ifc_ccmni_md_cfg(const char *ifname, int md_id) {
++    struct ifreq ifr;
++    int ret = 0;
++    int ctl_sock = 0;
++
++    ifc_init_ifr(ifname, &ifr);
++    ifr.ifr_ifru.ifru_ivalue = md_id;
++
++    ctl_sock = socket(AF_INET, SOCK_DGRAM, 0);
++    if (ctl_sock < 0) {
++        printerr("ifc_ccmni_md_cfg: create ctl socket failed\n");
++        return -1;
++    }
++
++    if (ioctl(ctl_sock, SIOCSCCMNICFG, &ifr) < 0) {
++        printerr("ifc_ccmni_md_configure(ifname=%s, md_id=%d) error:%d(%s)",
++            ifname, md_id, errno, strerror(errno));
++        ret = -1;
++    } else {
++        printerr("ifc_ccmni_md_configure(ifname=%s, md_id=%d) OK", ifname, md_id);
++    }
++
++    close(ctl_sock);
++    return ret;
++}
+diff --git a/libnetutils/include/netutils/ifc.h b/libnetutils/include/netutils/ifc.h
+index 3b27234..34c1525 100644
+--- a/libnetutils/include/netutils/ifc.h
++++ b/libnetutils/include/netutils/ifc.h
+@@ -61,6 +61,10 @@ extern int ifc_configure(const char *ifname, in_addr_t address,
+ 
+ extern in_addr_t prefixLengthToIpv4Netmask(int prefix_length);
+ 
++extern int ifc_set_throttle(const char *ifname, int rxKbps, int txKbps);
++extern int ifc_set_txq_state(const char *ifname, int state);
++extern int ifc_ccmni_md_cfg(const char *ifname, int md_id);
++
+ __END_DECLS
+ 
+ #endif /* _NETUTILS_IFC_H_ */

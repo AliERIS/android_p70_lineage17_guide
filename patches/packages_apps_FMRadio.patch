@@ -1,0 +1,12 @@
+diff --git a/jni/fmr/Android.mk b/jni/fmr/Android.mk
+index 90cf5c3..c4385e4 100644
+--- a/jni/fmr/Android.mk
++++ b/jni/fmr/Android.mk
+@@ -37,6 +37,7 @@ LOCAL_SHARED_LIBRARIES := \
+ 
+ LOCAL_MODULE := libfmjni
+ LOCAL_MODULE_TAGS := optional
++LOCAL_CFLAGS += -Wno-error
+ 
+ include $(BUILD_SHARED_LIBRARY)
+ 

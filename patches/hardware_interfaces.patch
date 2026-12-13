@@ -1,0 +1,188 @@
+diff --git a/audio/core/all-versions/default/Android.bp b/audio/core/all-versions/default/Android.bp
+index a1af3c4..c27e0e7 100644
+--- a/audio/core/all-versions/default/Android.bp
++++ b/audio/core/all-versions/default/Android.bp
+@@ -56,6 +56,7 @@ cc_library_shared {
+     cflags: [
+         "-DMAJOR_VERSION=2",
+         "-DMINOR_VERSION=0",
++        "-DSUPPRESS_MTK_AUDIO_BLOB_ERR_MSG",
+         "-include common/all-versions/VersionMacro.h",
+     ]
+ }
+diff --git a/audio/core/all-versions/default/StreamOut.cpp b/audio/core/all-versions/default/StreamOut.cpp
+index 19f925a..3bdf9e7 100644
+--- a/audio/core/all-versions/default/StreamOut.cpp
++++ b/audio/core/all-versions/default/StreamOut.cpp
+@@ -504,6 +504,9 @@ Result StreamOut::getPresentationPositionImpl(audio_stream_out_t* stream, uint64
+     // continuously querying it, but the stream has been stopped.
+     static const std::vector<int> ignoredErrors{EINVAL, EAGAIN, ENODATA};
+     Result retval(Result::NOT_SUPPORTED);
++#ifdef SUPPRESS_MTK_AUDIO_BLOB_ERR_MSG
++    if (true) return retval;
++#endif
+     if (stream->get_presentation_position == NULL) return retval;
+     struct timespec halTimeStamp;
+     retval = Stream::analyzeStatus("get_presentation_position",
+diff --git a/bluetooth/1.0/default/vendor_interface.cc b/bluetooth/1.0/default/vendor_interface.cc
+index d56e344..458253c 100644
+--- a/bluetooth/1.0/default/vendor_interface.cc
++++ b/bluetooth/1.0/default/vendor_interface.cc
+@@ -22,6 +22,8 @@
+ 
+ #include <dlfcn.h>
+ #include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include "bluetooth_address.h"
+ #include "h4_protocol.h"
+@@ -207,9 +209,20 @@ bool VendorInterface::Open(InitializeCompleteCallback initialize_complete_cb,
+ 
+   // Get the local BD address
+ 
+-  uint8_t local_bda[BluetoothAddress::kBytes];
++  uint8_t local_bda[BluetoothAddress::kBytes] = {0x00, 0x00, 0x46, 0x67, 0x52, 0x01};
+   if (!BluetoothAddress::get_local_address(local_bda)) {
+-    LOG_ALWAYS_FATAL("%s: No Bluetooth Address!", __func__);
++    int nvram_fd = open("/data/nvram/APCFG/APRDEB/BT_Addr", O_RDONLY);
++    if (nvram_fd >= 0) {
++      uint8_t nvram_bda[BluetoothAddress::kBytes] = {0};
++      if (read(nvram_fd, nvram_bda, sizeof(nvram_bda)) == sizeof(nvram_bda)) {
++        const uint8_t zero_bda[BluetoothAddress::kBytes] = {0};
++        if (memcmp(nvram_bda, zero_bda, sizeof(nvram_bda)) != 0) {
++          memcpy(local_bda, nvram_bda, sizeof(local_bda));
++        }
++      }
++      close(nvram_fd);
++    }
++    ALOGW("%s: No standard BDADDR property/file; delegating to libbt-vendor NVRAM", __func__);
+   }
+   int status = lib_interface_->init(&lib_callbacks, (unsigned char*)local_bda);
+   if (status) {
+diff --git a/camera/device/1.0/default/CameraDevice.cpp b/camera/device/1.0/default/CameraDevice.cpp
+index a1f1830..36e896f 100644
+--- a/camera/device/1.0/default/CameraDevice.cpp
++++ b/camera/device/1.0/default/CameraDevice.cpp
+@@ -36,6 +36,8 @@ using ::android::hardware::graphics::common::V1_0::PixelFormat;
+ 
+ HandleImporter CameraDevice::sHandleImporter;
+ 
++static CameraDevice* sUser = nullptr;
++
+ Status CameraDevice::getHidlStatus(const int& status) {
+     switch (status) {
+         case 0: return Status::OK;
+@@ -361,7 +363,7 @@ CameraDevice::CameraHeapMemory::~CameraHeapMemory() {
+ // shared memory methods
+ camera_memory_t* CameraDevice::sGetMemory(int fd, size_t buf_size, uint_t num_bufs, void *user) {
+     ALOGV("%s", __FUNCTION__);
+-    CameraDevice* object = static_cast<CameraDevice*>(user);
++    CameraDevice* object = (user == nullptr) ? sUser : static_cast<CameraDevice*>(user);
+     if (object->mDeviceCallback == nullptr) {
+         ALOGE("%s: camera HAL request memory while camera is not opened!", __FUNCTION__);
+         return nullptr;
+@@ -412,7 +414,7 @@ void CameraDevice::sPutMemory(camera_memory_t *data) {
+ // Callback forwarding methods
+ void CameraDevice::sNotifyCb(int32_t msg_type, int32_t ext1, int32_t ext2, void *user) {
+     ALOGV("%s", __FUNCTION__);
+-    CameraDevice* object = static_cast<CameraDevice*>(user);
++    CameraDevice* object = (user == nullptr) ? sUser : static_cast<CameraDevice*>(user);
+     if (object->mDeviceCallback != nullptr) {
+         object->mDeviceCallback->notifyCallback((NotifyCallbackMsg) msg_type, ext1, ext2);
+     }
+@@ -421,7 +423,7 @@ void CameraDevice::sNotifyCb(int32_t msg_type, int32_t ext1, int32_t ext2, void
+ void CameraDevice::sDataCb(int32_t msg_type, const camera_memory_t *data, unsigned int index,
+         camera_frame_metadata_t *metadata, void *user) {
+     ALOGV("%s", __FUNCTION__);
+-    CameraDevice* object = static_cast<CameraDevice*>(user);
++    CameraDevice* object = (user == nullptr) ? sUser : static_cast<CameraDevice*>(user);
+     sp<CameraHeapMemory> mem(static_cast<CameraHeapMemory*>(data->handle));
+     if (index >= mem->mNumBufs) {
+         ALOGE("%s: invalid buffer index %d, max allowed is %d", __FUNCTION__,
+@@ -533,7 +535,7 @@ void CameraDevice::handleCallbackTimestamp(
+ void CameraDevice::sDataCbTimestamp(nsecs_t timestamp, int32_t msg_type,
+         const camera_memory_t *data, unsigned index, void *user) {
+     ALOGV("%s", __FUNCTION__);
+-    CameraDevice* object = static_cast<CameraDevice*>(user);
++    CameraDevice* object = (user == nullptr) ? sUser : static_cast<CameraDevice*>(user);
+     // Start refcounting the heap object from here on.  When the clients
+     // drop all references, it will be destroyed (as well as the enclosed
+     // MemoryHeapBase.
+@@ -718,6 +720,7 @@ Return<Status> CameraDevice::open(const sp<ICameraDeviceCallback>& callback) {
+ #endif
+ 
+     if (mDevice->ops->set_callbacks) {
++        sUser = this;
+         mDevice->ops->set_callbacks(mDevice,
+                 sNotifyCb, sDataCb, sDataCbTimestamp, sGetMemory, this);
+     }
+diff --git a/camera/provider/2.4/default/service.cpp b/camera/provider/2.4/default/service.cpp
+index 4475f7d..aa78bb5 100644
+--- a/camera/provider/2.4/default/service.cpp
++++ b/camera/provider/2.4/default/service.cpp
+@@ -38,9 +38,8 @@ const bool kLazyService = false;
+ int main()
+ {
+     ALOGI("CameraProvider@2.4 legacy service is starting.");
+-    // The camera HAL may communicate to other vendor components via
+-    // /dev/vndbinder
+-    android::ProcessState::initWithDriver("/dev/vndbinder");
++    // Legacy non-Treble MTK camera HAL uses /dev/binder for sensorservice;
++    // initializing /dev/vndbinder here starves libcam.utils.sensorlistener.so.
+     status_t status;
+     if (kLazyService) {
+         status = defaultLazyPassthroughServiceImplementation<ICameraProvider>("legacy/0",
+diff --git a/power/1.0/default/Power.cpp b/power/1.0/default/Power.cpp
+index 51f87f5..b91a6e8 100644
+--- a/power/1.0/default/Power.cpp
++++ b/power/1.0/default/Power.cpp
+@@ -35,7 +35,6 @@ Power::Power(power_module_t *module) : mModule(module) {
+ }
+ 
+ Power::~Power() {
+-    delete(mModule);
+ }
+ 
+ // Methods from ::android::hardware::power::V1_0::IPower follow.
+diff --git a/sensors/1.0/default/Sensors.cpp b/sensors/1.0/default/Sensors.cpp
+index 1100dd6..c41a744 100644
+--- a/sensors/1.0/default/Sensors.cpp
++++ b/sensors/1.0/default/Sensors.cpp
+@@ -95,7 +95,7 @@ Sensors::Sensors()
+ 
+     // Require all the old HAL APIs to be present except for injection, which
+     // is considered optional.
+-    CHECK_GE(getHalDeviceVersion(), SENSORS_DEVICE_API_VERSION_1_3);
++    CHECK_GE(getHalDeviceVersion(), SENSORS_DEVICE_API_VERSION_1_0);
+ 
+     if (getHalDeviceVersion() == SENSORS_DEVICE_API_VERSION_1_4) {
+         if (mSensorDevice->inject_sensor_data == nullptr) {
+diff --git a/wifi/1.3/default/android.hardware.wifi@1.0-service.rc b/wifi/1.3/default/android.hardware.wifi@1.0-service.rc
+index cf849d0..68151db 100644
+--- a/wifi/1.3/default/android.hardware.wifi@1.0-service.rc
++++ b/wifi/1.3/default/android.hardware.wifi@1.0-service.rc
+@@ -1,5 +1,5 @@
+ service vendor.wifi_hal_legacy /vendor/bin/hw/android.hardware.wifi@1.0-service
+     class hal
+     capabilities NET_ADMIN NET_RAW SYS_MODULE
+-    user wifi
+-    group wifi gps
++    user root
++    group wifi gps inet
+diff --git a/wifi/1.3/default/wifi_status_util.cpp b/wifi/1.3/default/wifi_status_util.cpp
+index 0a5bb13..9ca1366 100644
+--- a/wifi/1.3/default/wifi_status_util.cpp
++++ b/wifi/1.3/default/wifi_status_util.cpp
+@@ -92,6 +92,11 @@ WifiStatus createWifiStatusFromLegacyError(legacy_hal::wifi_error error,
+ 
+         case legacy_hal::WIFI_ERROR_UNKNOWN:
+             return createWifiStatus(WifiStatusCode::ERROR_UNKNOWN, "unknown");
++
++        default:
++            const std::string errStr =
++                "errno: " + std::to_string(error) + " (" + strerror(error) + ")";
++            return createWifiStatus(WifiStatusCode::ERROR_UNKNOWN, errStr);
+     }
+ }
+ 

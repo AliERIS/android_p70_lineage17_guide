@@ -1,0 +1,14 @@
+diff --git a/hostapd/hostapd.android.rc b/hostapd/hostapd.android.rc
+index c8792d6..46f9ece 100644
+--- a/hostapd/hostapd.android.rc
++++ b/hostapd/hostapd.android.rc
+@@ -16,7 +16,7 @@ service hostapd /vendor/bin/hw/hostapd
+     interface android.hardware.wifi.hostapd@1.1::IHostapd default
+     class main
+     capabilities NET_ADMIN NET_RAW
+-    user wifi
+-    group wifi net_raw net_admin
++    user root
++    group wifi net_raw net_admin inet
+     disabled
+     oneshot

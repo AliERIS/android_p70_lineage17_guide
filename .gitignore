@@ -1,0 +1,21 @@
+los17/
+ccache/
+kernel-out/
+backup/
+bugreport/
+bin/
+ref/
+.repo-home/
+last_kmsg.txt
+
+# Cloned separately by repo / local_manifests
+device/
+hardware/
+vendor/
+kernel/
+
+# Editor/temp
+*.orig
+*.rej
+*.bak
+*~
